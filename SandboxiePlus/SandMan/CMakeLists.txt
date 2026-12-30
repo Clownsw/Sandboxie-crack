@@ -15,6 +15,9 @@ add_executable(SandMan WIN32
     Views/TraceView.cpp
     Views/StackView.cpp
     Helpers/IniHighlighter.cpp
+    Helpers/Documentation.cpp
+    Helpers/DocumentationSearch.cpp
+    Windows/DocumentationWindow.cpp
     Helpers/TabOrder.cpp
     Windows/BorderFontDialog.cpp
     Windows/OptionsWindow.cpp
@@ -27,9 +30,13 @@ add_executable(SandMan WIN32
     Windows/SnapshotsWindow.cpp
     Windows/SelectBoxWindow.cpp
     Windows/ShellBoxSelector.cpp
-    Windows/SupportDialog.cpp
     Windows/TestProxyDialog.cpp
-    OnlineUpdater.cpp
+    ../Support/OnlineUpdater.cpp
+    ../Support/SupportCert.cpp
+    ../Support/SupportDialog.cpp
+    SbieSupport.cpp
+    ../Support/SupportPage.cpp
+    ../Support/UpdaterPage.cpp
     Wizards/NewBoxWizard.cpp
     Wizards/TemplateWizard.cpp
     Wizards/SetupWizard.cpp
@@ -48,7 +55,6 @@ add_executable(SandMan WIN32
     Mcp/McpOperate.cpp
     Mcp/McpReport.cpp
     Mcp/McpKnowledge.cpp
-    Mcp/McpDocs.cpp
     Mcp/McpProtocol.cpp
     Mcp/McpRedact.cpp
     Mcp/McpSession.cpp
@@ -92,6 +98,10 @@ add_executable(SandMan WIN32
     Helpers/ReadDirectoryChangesPrivate.h
     Helpers/TabOrder.h
     Helpers/IniHighlighter.h
+    Helpers/Documentation.h
+    Helpers/DocumentationSearch.h
+    Windows/DocumentationWindow.h
+    Helpers/IniValueTokenizer.h
     Helpers/MiniDumpFilter.h
     Windows/RecoveryWindow.h
     Windows/PopUpWindow.h
@@ -103,9 +113,14 @@ add_executable(SandMan WIN32
     Windows/EditorSettingsWindow.h
     Windows/SelectBoxWindow.h
     Windows/ShellBoxSelector.h
-    Windows/SupportDialog.h
     Windows/TestProxyDialog.h
-    OnlineUpdater.h
+    ../Support/OnlineUpdater.h
+    ../Support/SupportCert.h
+    ../Support/SupportDialog.h
+    SbieSupport.h
+    SupportConfig.h
+    ../Support/SupportPage.h
+    ../Support/UpdaterPage.h
     Wizards/NewBoxWizard.h
     Wizards/TemplateWizard.h
     Wizards/SetupWizard.h
@@ -126,7 +141,6 @@ add_executable(SandMan WIN32
     Mcp/McpReport.h
     Mcp/McpKnowledge.h
     Mcp/McpConsent.h
-    Mcp/McpDocs.h
     Mcp/McpProtocol.h
     Mcp/McpRedact.h
     Mcp/McpTools.h
@@ -158,6 +172,8 @@ add_executable(SandMan WIN32
     Forms/ExtractDialog.ui
     Forms/RenameSandboxDialog.ui
     Forms/TestProxyDialog.ui
+    ../Support/SupportPage.ui
+    ../Support/UpdaterPage.ui
 
     Resources/SandMan.qrc
 )

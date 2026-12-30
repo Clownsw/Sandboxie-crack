@@ -1,10 +1,21 @@
 #include "stdafx.h"
 #include "SandMan.h"
+#include <QHelpEvent>
+#include <QToolTip>
+#include <QPlainTextEdit>
+#include <QClipboard>
+#include "Wizards/BoxAssistant.h"
+
 #include "../MiscHelpers/Common/Common.h"
 #include "../MiscHelpers/Common/ExitDialog.h"
 #include "../MiscHelpers/Common/SortFilterProxyModel.h"
 #include "Views/SbieView.h"
 #include "../MiscHelpers/Common/CheckableMessageBox.h"
+#include <QAbstractItemView>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QLabel>
+#include <QVBoxLayout>
 #include <QWinEventNotifier>
 #include "../MiscHelpers/Common/MultiErrorDialog.h"
 #include "../QSbieAPI/SbieUtils.h"
@@ -24,11 +35,11 @@
 #include "Wizards/SetupWizard.h"
 #include "Helpers/WinAdmin.h"
 #include "../MiscHelpers/Common/OtherFunctions.h"
-#include "Windows/SupportDialog.h"
+#include "../Support/SupportDialog.h"
 #include "../MiscHelpers/Archive/Archive.h"
 #include "../MiscHelpers/Archive/ArchiveFS.h"
 #include "Views/FileView.h"
-#include "OnlineUpdater.h"
+#include "SbieSupport.h"
 #include "../MiscHelpers/Common/NeonEffect.h"
 #include <QVariantAnimation>
 #include <QSessionManager>
@@ -38,8 +49,10 @@
 #include "Helpers/WinHelper.h"
 #include "../QSbieAPI/Helpers/DbgHelper.h"
 #include "Windows/BoxImageWindow.h"
-#include "Wizards/BoxAssistant.h"
 #include "Boxes/BoxReport.h"
+#include "Windows/DocumentationWindow.h"
+#include "Helpers/IniHighlighter.h"
+#include "Helpers/Documentation.h"
 #include "Brand.h"
 #include "Mcp/McpServer.h"
 #include "Mcp/McpSession.h"
@@ -57,6 +70,76 @@
 #include "CustomStyles.h"
 #include <QElapsedTimer>
 #include <QScreen>
+
+Q_DECLARE_METATYPE(CSandMan::SSbieMsg)
+
+namespace {
+enum { MessageContextRole = Qt::UserRole + 2 };
+
+bool CanTroubleshoot(const CSandMan::SSbieMsg& msg)
+{
+	const quint32 id = msg.MsgCode & 0xFFFF;
+	if (!id || !theGUI->GetScripts())
+		return false;
+	theGUI->GetScripts()->PrepareMessageIssues();
+	return !CBoxAssistant::FindMessageIssue(msg.MsgCode).isEmpty();
+}
+
+QString MessagePreview(QString text)
+{
+	return text.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+		.replace(QChar(0x2028), ' ').replace(QChar(0x2029), ' ');
+}
+
+#ifndef _DEBUG
+QString LinkedPreview(const QString& message, const QString& link, const QString& process)
+{
+	const int start = process == "System" ? 0 : process.size() + 2;
+	return MessagePreview(message.left(start)).toHtmlEscaped()
+		+ "<a href=\"" + link.toHtmlEscaped() + "\">" + message.mid(start, 8).toHtmlEscaped()
+		+ "</a>" + MessagePreview(message.mid(start + 8)).toHtmlEscaped();
+}
+#endif
+
+void ShowMessageTip(const QPoint& pos, const QString& text, QWidget* widget)
+{
+	QToolTip::showText(pos, "<div style=\"white-space:pre-wrap\">" + text.toHtmlEscaped() + "</div>", widget);
+}
+
+// Compact only the painted text. Copy and search still use the complete display role.
+class CMessageDelegate : public CTreeItemDelegate
+{
+public:
+	QString displayText(const QVariant& value, const QLocale& locale) const override
+	{
+		return MessagePreview(CTreeItemDelegate::displayText(value, locale));
+	}
+
+	bool helpEvent(QHelpEvent* event, QAbstractItemView* view, const QStyleOptionViewItem& option, const QModelIndex& index) override
+	{
+		if (event->type() == QEvent::ToolTip && index.column() == 1) {
+			ShowMessageTip(event->globalPos(), index.data().toString(), view->viewport());
+			return true;
+		}
+		return CTreeItemDelegate::helpEvent(event, view, option, index);
+	}
+};
+
+class CMessageLabel : public QLabel
+{
+public:
+	QPersistentModelIndex Index;
+
+	bool event(QEvent* event) override
+	{
+		if (event->type() == QEvent::ToolTip && Index.isValid()) {
+			ShowMessageTip(static_cast<QHelpEvent*>(event)->globalPos(), Index.data().toString(), this);
+			return true;
+		}
+		return QLabel::event(event);
+	}
+};
+}
 
 CSbiePlusAPI* theAPI = NULL;
 
@@ -184,6 +267,11 @@ static int CGetNotificationTargetMonitorSetting()
 static int CGetSupportDialogTargetMonitorSetting()
 {
 	return theConf->GetInt("Options/SupportDialogWindowTargetMonitor", CGetNonMainTargetMonitorSetting());
+}
+
+static int CGetDocumentationTargetMonitorSetting()
+{
+	return theConf->GetInt("Options/DocumentationWindowTargetMonitor", CGetNonMainTargetMonitorSetting());
 }
 
 static int CGetWindowsMonitorNumber(const QString& screenName)
@@ -428,6 +516,8 @@ static void CApplyConfiguredMonitorPlacement(QWidget* pWidget)
 		monitorSetting = CGetNotificationTargetMonitorSetting();
 	else if (qobject_cast<CSupportDialog*>(pWidget))
 		monitorSetting = CGetSupportDialogTargetMonitorSetting();
+	else if (qobject_cast<CDocumentationWindow*>(pWidget))
+		monitorSetting = CGetDocumentationTargetMonitorSetting();
 	else if (qobject_cast<CRecoveryWindow*>(pWidget) || qobject_cast<CRecoveryLogWnd*>(pWidget))
 		monitorSetting = CGetRecoveryTargetMonitorSetting();
 	else
@@ -641,7 +731,15 @@ CSandMan::CSandMan(const QString& BoxDesktop, bool bAutoRun, CStartupMessageBuff
 	m_bStopPending = false;
 
 
-	m_pUpdater = new COnlineUpdater(this);
+	// Support (..\Support): the certificate and the updater, Sandboxie-Plus's (SbieSupport.cpp)
+	CSbieCert* pCert = new CSbieCert(this);
+	connect(pCert, &CSupportCert::CertUpdated, this, [this]() {
+		emit CertUpdated();
+		if (m_pLabel)
+			UpdateLabel();	// the label asking for support goes with a certificate, and comes back without one
+	});
+	m_pUpdater = new CSbieUpdater(this);
+	connect(m_pUpdater, &COnlineUpdater::StateChanged, this, &CSandMan::UpdateLabel);
 
 	m_SbieScripts = new CScriptManager(this);
 
@@ -668,6 +766,7 @@ CSandMan::CSandMan(const QString& BoxDesktop, bool bAutoRun, CStartupMessageBuff
 	m_iRefreshTick = 0;
 
 	m_pSummaryInfo = new QLabel();
+	m_pSummaryInfo->setProperty("documentationBackgroundGuide", property("documentationBackgroundGuide"));
 	m_pSummaryInfo->setContentsMargins(4, 0, 8, 0);
 	statusBar()->addPermanentWidget(m_pSummaryInfo, 1); // stretch=1 -> left-aligned summary
 
@@ -781,6 +880,9 @@ CSandMan::CSandMan(const QString& BoxDesktop, bool bAutoRun, CStartupMessageBuff
 
 CSandMan::~CSandMan()
 {
+	if (m_pMcpServerImpl)
+		m_pMcpServerImpl->Stop();
+	delete m_pDocumentationWindow.data();
 	theAPI->StopStartMenuScans();
 
 	m_pPopUpWindow->close();
@@ -997,6 +1099,14 @@ void CSandMan::CreateHelpMenu(bool bAdvanced)
 			tr("Troubleshoot with an AI Agent"), this, SLOT(OnMcpHelp()));
 		m_pMcpHelp->setToolTip(tr("Set up an AI agent to look at a sandbox with you - which "
 			"clients are supported, and the exact configuration each one needs."));
+		m_pMenuHelp->addAction(CSandMan::GetIcon("Help"), tr("Offline Documentation"), this, [this]() {
+			// The built-in viewer is a premium feature; without an active certificate
+			// explain that free users use the online documentation and offer to open it.
+			if (g_CertInfo.active)
+				GetDocumentationWindow()->ShowDocumentation();
+			else
+				ShowDocumentationInfo(this, true);
+		});
 		m_pManual = m_pMenuHelp->addAction(CSandMan::GetIcon("Help"), tr("Online Documentation"), this, SLOT(OnHelp()));
 		m_pForum = m_pMenuHelp->addAction(CSandMan::GetIcon("Forum"), tr("Visit Support Forum"), this, SLOT(OnHelp()));
 		m_pMenuHelp->addSeparator();
@@ -1793,8 +1903,35 @@ void CSandMan::CreateView(int iViewMode)
 	});
 	m_pFileView = new CFileView();
 
+	const QString mainGuide = QStringLiteral("sbie://docs/PlusContent/SandMan/");
+	const QString boxGuide = QStringLiteral("sbie://docs/PlusContent/SandboxManagement/");
+	const QString recoveryGuide = QStringLiteral("sbie://docs/PlusContent/FileRecovery/#recovery-log");
+	setProperty("documentationBackgroundGuide", mainGuide);
+	m_pMainWidget->setProperty("documentationBackgroundGuide", mainGuide);
+	statusBar()->setProperty("documentationBackgroundGuide", mainGuide);
+	m_pBoxView->setProperty("documentationBackgroundGuide", boxGuide);
+	CControlHelp::BindTreeBackground(m_pBoxView->GetTree(), boxGuide);
+
+	m_pLogTabs = iViewMode == 1 ? new QTabWidget() : nullptr;
+	auto* help = CControlHelp::ForWindow(this);
+	// Replace the layout's weak references on each rebuild. Vintage has a separate files page.
+	help->SetF1Fallback([boxes = QPointer<CSbieView>(m_pBoxView), files = QPointer<CFileView>(m_pFileView),
+		logs = QPointer<QTabWidget>(m_pLogTabs), iViewMode, boxGuide, mainGuide](QWidget* focus) {
+		if (focus && logs && logs->isVisible() && (focus == logs.data() || logs->isAncestorOf(focus)) && logs->currentWidget())
+			return logs->currentWidget()->property("documentationBackgroundGuide").toString();
+		if (files && files->isVisible() && (iViewMode == 2 || (focus && (focus == files.data() || files->isAncestorOf(focus)))))
+			return CFileView::DocumentationUrl();
+		if (focus && boxes && boxes->isVisible() && (focus == boxes->GetTree() || boxes->GetTree()->isAncestorOf(focus))
+			&& boxes->IsCurrentBoxOrGroup())
+			return boxGuide;
+		return mainGuide;
+	});
+
 	if (iViewMode != 1) {
 		m_pRecoveryLogWnd = new CRecoveryLogWnd(m_pMainWidget);
+		m_pRecoveryLogWnd->setProperty("documentationBackgroundGuide", recoveryGuide);
+		CControlHelp::BindTreeBackground(m_pRecoveryLogWnd->m_pRecoveryLog->GetView(), recoveryGuide);
+		CControlHelp::ForWindow(m_pRecoveryLogWnd)->SetF1Fallback([recoveryGuide](QWidget*) { return recoveryGuide; });
 		connect(this, SIGNAL(Closed()), m_pRecoveryLogWnd, SLOT(close()));
 	}
 	else
@@ -1806,6 +1943,7 @@ void CSandMan::CreateView(int iViewMode)
 		m_pViewStack->addWidget(m_pBoxView);
 
 		QWidget* pFileView = new QWidget();
+		pFileView->setProperty("documentationBackgroundGuide", CFileView::DocumentationUrl());
 		QGridLayout* pFileLayout = new QGridLayout(pFileView);
 		pFileLayout->setContentsMargins(0,0,0,0);
 
@@ -1824,8 +1962,6 @@ void CSandMan::CreateView(int iViewMode)
 
 		m_pPanelSplitter = NULL;
 		m_pLogSplitter = NULL;
-
-		m_pLogTabs = NULL;
 
 		m_pMessageLog = NULL;
 		m_pTraceView = NULL;
@@ -1859,12 +1995,13 @@ void CSandMan::CreateView(int iViewMode)
 
 	if (iViewMode == 1)
 	{
-		m_pLogTabs = new QTabWidget();
 		m_pLogSplitter->addWidget(m_pLogTabs);
 
 		// Message Log
 		m_pMessageLog = new CPanelWidgetEx();
-		m_pMessageLog->GetTree()->setItemDelegate(new CTreeItemDelegate());
+		auto delegate = new CMessageDelegate();
+		delegate->setParent(m_pMessageLog->GetTree());
+		m_pMessageLog->GetTree()->setItemDelegate(delegate);
 
 		m_pMessageLog->GetTree()->setAlternatingRowColors(theConf->GetBool("Options/AltRowColors", false));
 
@@ -1886,24 +2023,18 @@ void CSandMan::CreateView(int iViewMode)
 		m_pMessageLog->GetView()->setVerticalScrollMode(QAbstractItemView::ScrollPerItem);
 		connect(m_pMessageLog->GetTree(), SIGNAL(itemDoubleClicked(QTreeWidgetItem*, int)), this, SLOT(OnMessageLogDblClick(QTreeWidgetItem*, int)));
 
+		SetupMessageActions();
+		const QString messageGuide = QStringLiteral("sbie://docs/Content/SBIEMessages/");
+		m_pMessageLog->setProperty("documentationBackgroundGuide", messageGuide);
+		CControlHelp::BindTreeBackground(m_pMessageLog->GetView(), messageGuide);
 		m_pLogTabs->addTab(m_pMessageLog, tr("Sbie Messages"));
 
 		m_PendingMessageLog.clear();
 		m_MessageLogPlainItemModeUntil = 0;
 		m_MessageLogFlushPending = false;
 		m_FlushingMessageLog = false;
-		foreach(const SSbieMsg & Msg, m_MessageLog) {
-			// Diagnostic events are in the list now but were never shown here,
-			// and this rebuild must not start showing them.
-			if (Msg.Kind == SSbieMsg::eDiagnostic)
-				continue;
-			if (Msg.Kind == SSbieMsg::eNotice) {
-				AddLogMessage(Msg.TimeStamp, Msg.MsgData.value(0));
-				continue;
-			}
-			QString Link, Message = FormatSbieMessage(Msg.MsgCode, Msg.MsgData, Msg.ProcessName, &Link);
-			AddLogMessage(Msg.TimeStamp, Message, Link);
-		}
+		foreach(const SSbieMsg & Msg, m_MessageLog)
+			QueueMessage(Msg);
 		//
 
 		m_pTraceView = new CTraceView(false, this);
@@ -1937,13 +2068,13 @@ void CSandMan::CreateView(int iViewMode)
 		m_pRecoveryLog->GetView()->setSelectionMode(QAbstractItemView::ExtendedSelection);
 		m_pRecoveryLog->GetView()->setSortingEnabled(false);
 
+		m_pRecoveryLog->setProperty("documentationBackgroundGuide", recoveryGuide);
+		CControlHelp::BindTreeBackground(m_pRecoveryLog->GetView(), recoveryGuide);
 		m_pLogTabs->addTab(m_pRecoveryLog, tr("Recovery Log"));
 		//
 	}
 	else {
 		m_pLogSplitter = NULL;
-
-		m_pLogTabs = NULL;
 
 		m_pMessageLog = NULL;
 		m_pTraceView = NULL;
@@ -2491,7 +2622,7 @@ void CSandMan::OnMessage(const QString& MsgData)
 			}
 		}
 
-		CSupportDialog::CheckSupport(true);
+		CSbieCert::CheckSupport(true);
 		if (m_bQuitRequested)
 			return;
 
@@ -3275,7 +3406,7 @@ void CSandMan::OnBoxAdded(const CSandBoxPtr& pBox)
 
 void CSandMan::EnumBoxLinks(QMap<QString, QMap<QString,SBoxLink> > &BoxLinks, const QString& Prefix, const QString& Folder, bool bWithSubDirs)
 {
-	QRegularExpression exp("(^|/)\\[[0-9Sa-zA-Z_]+\\] ");
+	QRegularExpression exp("(?:^|/)(\\[([0-9Sa-zA-Z_]+)\\] )");
 
 	QStringList	Files = ListDir(Folder, QStringList() << "*.lnk" << "*.url", bWithSubDirs);
 	foreach(QString File, Files)
@@ -3284,9 +3415,9 @@ void CSandMan::EnumBoxLinks(QMap<QString, QMap<QString,SBoxLink> > &BoxLinks, co
 		if(!result.hasMatch())
 			continue;
 
-		int pos = result.capturedStart() + 1;
-		int len = result.capturedLength() - 1;
-		QString BoxName = File.mid(pos + 1, len - 3);
+		int pos = result.capturedStart(1);
+		int len = result.capturedLength(1);
+		QString BoxName = result.captured(2);
 
 		SBoxLink BoxLink;
 		BoxLink.RelPath = (Prefix + "/" + QString(File).remove(pos, len));
@@ -3452,7 +3583,7 @@ void CSandMan::OnStartMenuChanged()
 
 void CSandMan::OnBoxOpened(const CSandBoxPtr& pBox)
 {
-	CSupportDialog::CheckSupport(true);
+	CSbieCert::CheckSupport(true);
 }
 
 void CSandMan::OnBoxClosed(const CSandBoxPtr& pBox)
@@ -3627,11 +3758,11 @@ void CSandMan::OnStatusChanged()
 
 		theAPI->WatchIni(true, theConf->GetBool("Options/WatchIni", true));
 
-		SB_STATUS Status = ReloadCert();
-		if (Status)
-			CSettingsWindow::LoadCertificate();
-		else if(Status.GetStatus() != 0xc0000225 /*STATUS_NOT_FOUND*/)
-			SetCertificate(""); // always delete invalid certificates
+		quint32 Status = ReloadCert();
+		if (Status == CERT_STATUS_OK)
+			CSupportCert::LoadCertificate();
+		else if(Status != CERT_STATUS_NOT_FOUND)
+			CSupportCert::SetCertificate(""); // always delete invalid certificates
 		// The label asking for support is for those without a certificate.
 		// Where the certificate is only found on connecting (beside the
 		// configuration, not beside the program) it was made before that.
@@ -3949,7 +4080,7 @@ void CSandMan::OnMenuHover(QAction* action)
 
 void CSandMan::CheckSupport()
 {
-	if (CSupportDialog::CheckSupport())
+	if (CSbieCert::CheckSupport())
 		return;
 
 	static bool ReminderShown = false;
@@ -3958,12 +4089,12 @@ void CSandMan::CheckSupport()
 		ReminderShown = true;
 		OpenSettings("Support");
 	}
-	else if (CSettingsWindow::CertRefreshRequired())
+	else if (CSupportCert::CertRefreshRequired())
 	{
 		if (!g_CertInfo.active)
 			OpenSettings("Support");
-		else if (CSettingsWindow::CertRefreshRequired())
-			CSettingsWindow::TryRefreshCert(this, this, SLOT(OnCertData(const QByteArray&, const QVariantMap&)));
+		else if (CSupportCert::CertRefreshRequired())
+			CSupportCert::TryRefreshCert(this, this, SLOT(OnCertData(const QByteArray&, const QVariantMap&)));
 	}
 }
 
@@ -3978,7 +4109,7 @@ void CSandMan::OnCertData(const QByteArray& Certificate, const QVariantMap& Para
 		return;
 	}
 
-	SetCertificate(Certificate);
+	CSupportCert::SetCertificate(Certificate);
 	ReloadCert(this);
 }
 
@@ -4073,6 +4204,21 @@ void CSandMan::OnHotKey(size_t id)
 		break;
 	}
 	}
+}
+
+CDocumentation* CSandMan::GetDocumentation(bool refresh)
+{
+	if (!m_Documentation)
+		m_Documentation.reset(new CDocumentation());
+	if (refresh) {
+		const QString path = m_Documentation->GetPackPath();
+		const QDateTime modified = m_Documentation->GetPackModified();
+		m_Documentation->Open();
+		if (path != m_Documentation->GetPackPath() || modified != m_Documentation->GetPackModified())
+			emit DocumentationChanged(true);
+	} else if (!m_Documentation->IsOpen())
+		m_Documentation->Open();
+	return m_Documentation.data();
 }
 
 //
@@ -4429,34 +4575,34 @@ void CSandMan::AddLogMessage(const QString& Message)
 	// used to be lost.
 	AppendMessageLog(SSbieMsg{ QDateTime::currentDateTime(), 0, QStringList() << Message,
 		QString(), QString(), SSbieMsg::eNotice });
-
-	if (!m_pMessageLog)
-		return;
-
-	AddLogMessage(QDateTime::currentDateTime(), Message);
 }
 
 void CSandMan::AppendMessageLog(const SSbieMsg& Msg)
 {
 	m_MessageLog.append(Msg);
+	QueueMessage(Msg);
 	// Oldest first. The recent past is what a diagnosis needs, and an unbounded
 	// list is a slow leak.
 	if (m_MessageLog.count() > m_MessageLogLimit)
 		m_MessageLog.remove(0, m_MessageLog.count() - m_MessageLogLimit);
 }
 
-void CSandMan::AddLogMessage(const QDateTime& TimeStamp, const QString& Message, const QString& Link)
+void CSandMan::QueueMessage(const SSbieMsg& msg)
 {
-	if (!m_pMessageLog)
+	if (!m_pMessageLog || msg.Kind == SSbieMsg::eDiagnostic)
 		return;
 
-	if (!m_PendingMessageLog.isEmpty() && m_PendingMessageLog.last().Message == Message) {
+	const QString Link = msg.MsgCode ? MakeSbieMsgLink(msg.MsgCode, msg.MsgData, msg.ProcessName) : QString();
+	const QString Message = msg.Kind == SSbieMsg::eNotice ? msg.MsgData.value(0)
+		: FormatSbieMessage(msg.MsgCode, msg.MsgData, msg.ProcessName);
+	if (!m_PendingMessageLog.isEmpty() && m_PendingMessageLog.last().Message == Message
+		&& m_PendingMessageLog.last().Context.SameContext(msg)) {
 		m_PendingMessageLog.last().Count++;
 		return;
 	}
 
 	SPendingMessageLogEntry Entry;
-	Entry.TimeStamp = TimeStamp;
+	Entry.Context = msg;
 	Entry.Message = Message;
 	Entry.Link = Link;
 	Entry.Count = 1;
@@ -4506,7 +4652,7 @@ void CSandMan::OnFlushMessageLog()
 	while (!m_PendingMessageLog.isEmpty())
 	{
 		SPendingMessageLogEntry Entry = m_PendingMessageLog.takeFirst();
-		AddLogMessageNow(Entry.TimeStamp, Entry.Message, Entry.Link, Entry.Count);
+		AddLogMessageNow(Entry.Context, Entry.Message, Entry.Link, Entry.Count);
 		ProcessedCount++;
 
 		if (ProcessedCount >= MaxMessagesPerFlush)
@@ -4530,11 +4676,13 @@ void CSandMan::OnFlushMessageLog()
 		ScheduleMessageLogFlush();
 }
 
-void CSandMan::AddLogMessageNow(const QDateTime& TimeStamp, const QString& Message, const QString& Link, int Count)
+void CSandMan::AddLogMessageNow(const SSbieMsg& msg, const QString& Message, const QString& Link, int Count)
 {
-	QRegularExpression tagExp("<[^>]*>");
 	QString TextMessage = Message;
-	TextMessage.remove(tagExp);
+	if (msg.Kind == SSbieMsg::eNotice) {
+		static const QRegularExpression tags("<[^>]*>");
+		TextMessage.remove(tags);
+	}
 
 #ifndef _DEBUG
 	const int PlainItemBacklogThreshold = 25;
@@ -4549,7 +4697,8 @@ void CSandMan::AddLogMessageNow(const QDateTime& TimeStamp, const QString& Messa
 	int last = m_pMessageLog->GetTree()->topLevelItemCount();
 	if (last > 0) {
 		QTreeWidgetItem* pItem = m_pMessageLog->GetTree()->topLevelItem(last-1);
-		if (pItem->data(1, Qt::UserRole).toString() == Message) {
+		if (pItem->data(1, Qt::UserRole).toString() == Message
+			&& pItem->data(1, MessageContextRole).value<SSbieMsg>().SameContext(msg)) {
 			int TotalCount = pItem->data(0, Qt::UserRole).toInt();
 			if (TotalCount == 0)
 				TotalCount = 1;
@@ -4559,40 +4708,147 @@ void CSandMan::AddLogMessageNow(const QDateTime& TimeStamp, const QString& Messa
 #ifndef _DEBUG
 			QLabel* pLabel = qobject_cast<QLabel*>(m_pMessageLog->GetTree()->itemWidget(pItem, 1));
 			if (pLabel)
-				pLabel->setText(Message + tr(" (%1)").arg(TotalCount));
+				pLabel->setText(LinkedPreview(pItem->text(1), Link, msg.ProcessName));
 #endif
 			return;
 		}
 	}
 
 	QString DisplayTextMessage = Count > 1 ? TextMessage + tr(" (%1)").arg(Count) : TextMessage;
-#ifndef _DEBUG
-	QString DisplayMessage = Count > 1 ? Message + tr(" (%1)").arg(Count) : Message;
-#endif
 
 	QTreeWidgetItem* pItem = new QTreeWidgetItem(); // Time|Message
-	pItem->setText(0, TimeStamp.toString("dd.MM.yyyy hh:mm:ss.zzz"));
-	//pItem->setToolTip(0, TimeStamp.toString("dd.MM.yyyy hh:mm:ss.zzz"));
+	pItem->setText(0, msg.TimeStamp.toString("dd.MM.yyyy hh:mm:ss.zzz"));
 	pItem->setData(1, Qt::UserRole, Message);
 	pItem->setData(1, Qt::UserRole + 1, Link);
-	if (!Link.isEmpty())
-		pItem->setToolTip(1, Link);
+	pItem->setData(1, MessageContextRole, QVariant::fromValue(msg));
 	if (Count > 1)
 		pItem->setData(0, Qt::UserRole, Count);
 	m_pMessageLog->GetTree()->addTopLevelItem(pItem);
 
 #ifndef _DEBUG
 	if (!UsePlainItem && !Link.isEmpty()) {
-		QLabel* pLabel = new QLabel(DisplayMessage);
+		auto pLabel = new CMessageLabel();
+		pLabel->Index = m_pMessageLog->GetTree()->model()->index(last, 1);
+		pLabel->setText(LinkedPreview(DisplayTextMessage, Link, msg.ProcessName));
 		pLabel->setContentsMargins(3, 0, 0, 0);
 		pLabel->setAutoFillBackground(true);
-		pLabel->setToolTip(Link);
-		connect(pLabel, SIGNAL(linkActivated(const QString&)), theGUI, SLOT(OpenUrl(const QString&)));
+		connect(pLabel, &QLabel::linkActivated, this, [this, msg, Link](const QString&) {
+			OpenMessageLink(QString(Link), SSbieMsg(msg));
+		});
 		m_pMessageLog->GetTree()->setItemWidget(pItem, 1, pLabel);
 	}
 #endif
 
 	pItem->setText(1, DisplayTextMessage);
+}
+
+void CSandMan::SetupMessageActions()
+{
+	auto tree = m_pMessageLog->GetTree();
+	auto menu = m_pMessageLog->GetMenu();
+	auto before = menu->actions().first();
+	auto fix = new QAction(GetIcon("FirstAid"), tr("Troubleshoot..."), tree);
+	auto docs = new QAction(tr("Open Documentation"), tree);
+	docs->setShortcut(QKeySequence(Qt::Key_F1));
+	docs->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+	docs->setAutoRepeat(false);
+	tree->addAction(docs);
+	auto details = new QAction(tr("Message Details..."), tree);
+	auto copy = new QAction(tr("Copy Full Message"), tree);
+	menu->insertActions(before, { fix, docs, details, copy });
+	menu->insertSeparator(before);
+	menu->setToolTipsVisible(true);
+
+	auto selected = [tree]() -> QTreeWidgetItem* {
+		const auto items = tree->selectedItems();
+		return items.size() == 1 ? items.first() : nullptr;
+	};
+	auto update = [tree, fix, docs, details, copy]() {
+		const auto items = tree->selectedItems();
+		auto item = items.size() == 1 ? items.first() : nullptr;
+		details->setEnabled(item != nullptr);
+		copy->setEnabled(item != nullptr);
+		docs->setEnabled(item && !item->data(1, Qt::UserRole + 1).toString().isEmpty());
+		fix->setEnabled(item && CanTroubleshoot(item->data(1, MessageContextRole).value<SSbieMsg>()));
+		fix->setToolTip(items.isEmpty() ? tr("Select a message to troubleshoot.")
+			: !item ? tr("Select a single message to troubleshoot.")
+			: !fix->isEnabled() ? tr("No troubleshooting procedure is available for this message.")
+			: tr("Troubleshoot the selected message."));
+	};
+	connect(tree, &QTreeWidget::itemSelectionChanged, tree, update);
+	connect(menu, &QMenu::aboutToShow, tree, update);
+	connect(GetScripts(), &CScriptManager::IssuesUpdated, tree, update);
+	connect(fix, &QAction::triggered, tree, [this, selected]() {
+		if (auto item = selected())
+			TroubleshootMessage(item->data(1, MessageContextRole).value<SSbieMsg>());
+	});
+	connect(details, &QAction::triggered, tree, [this, selected]() {
+		if (auto item = selected())
+			ShowMessageDetails(item);
+	});
+	connect(docs, &QAction::triggered, tree, [this, selected]() {
+		if (auto item = selected())
+			OpenMessageLink(item->data(1, Qt::UserRole + 1).toString(), item->data(1, MessageContextRole).value<SSbieMsg>());
+	});
+	connect(copy, &QAction::triggered, tree, [selected]() {
+		if (auto item = selected())
+			QApplication::clipboard()->setText(item->text(1));
+	});
+	update();
+}
+
+void CSandMan::ShowMessageDetails(QTreeWidgetItem* item)
+{
+	// The bounded log can evict this row while the dialog is open.
+	const auto msg = item->data(1, MessageContextRole).value<SSbieMsg>();
+	const QString link = item->data(1, Qt::UserRole + 1).toString();
+	const QString text = item->text(1);
+	QDialog dialog(this);
+	dialog.setWindowTitle(tr("Message Details"));
+	auto layout = new QVBoxLayout(&dialog);
+	QStringList fields;
+	fields << tr("Time: %1").arg(item->text(0));
+	if (msg.MsgCode)
+		fields << tr("Message: SBIE%1").arg(msg.MsgCode & 0xFFFF);
+	if (!msg.BoxName.isEmpty())
+		fields << tr("Sandbox: %1").arg(msg.BoxName);
+	if (!msg.ProcessName.isEmpty())
+		fields << tr("Process: %1").arg(msg.ProcessName);
+	auto info = new QLabel();
+	info->setTextFormat(Qt::PlainText);
+	info->setText(fields.join("\n"));
+	info->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	layout->addWidget(info);
+	auto body = new QPlainTextEdit();
+	body->setReadOnly(true);
+	body->setPlainText(text);
+	layout->addWidget(body);
+	auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+	auto copy = buttons->addButton(tr("Copy"), QDialogButtonBox::ActionRole);
+	connect(copy, &QPushButton::clicked, &dialog, [text]() { QApplication::clipboard()->setText(text); });
+	auto docs = buttons->addButton(tr("Documentation"), QDialogButtonBox::ActionRole);
+	docs->setEnabled(!link.isEmpty());
+	auto fix = buttons->addButton(tr("Troubleshoot..."), QDialogButtonBox::ActionRole);
+	fix->setIcon(GetIcon("FirstAid"));
+	fix->setEnabled(CanTroubleshoot(msg));
+	if (!fix->isEnabled())
+		fix->setToolTip(tr("No troubleshooting procedure is available for this message."));
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	connect(fix, &QPushButton::clicked, &dialog, &QDialog::accept);
+	connect(docs, &QPushButton::clicked, &dialog, [&dialog]() { dialog.done(2); });
+	layout->addWidget(buttons);
+	dialog.resize(640, 360);
+	const int result = dialog.exec();
+	if (result == QDialog::Accepted)
+		TroubleshootMessage(msg);
+	else if (result == 2)
+		OpenMessageLink(link, msg);
+}
+
+void CSandMan::TroubleshootMessage(const SSbieMsg& msg)
+{
+	if (CanTroubleshoot(msg))
+		ShowMessageAssistant(msg.MsgCode, msg.MsgData, msg.ProcessName, msg.BoxName);
 }
 
 void CSandMan::OnMessageLogDblClick(QTreeWidgetItem* pItem, int Column)
@@ -4602,7 +4858,9 @@ void CSandMan::OnMessageLogDblClick(QTreeWidgetItem* pItem, int Column)
 
 	QString Link = pItem->data(1, Qt::UserRole + 1).toString();
 	if (!Link.isEmpty())
-		OpenUrl(Link);
+		OpenMessageLink(Link, pItem->data(1, MessageContextRole).value<SSbieMsg>());
+	else
+		ShowMessageDetails(pItem);
 }
 
 QString CSandMan::FormatSbieMessage(quint32 MsgCode, const QStringList& MsgData, QString ProcessName, QString* pLink)
@@ -4844,12 +5102,8 @@ void CSandMan::OnLogSbieMessage(quint32 MsgCode, const QStringList& MsgData, qui
 	}
 #endif
 
-	AppendMessageLog(SSbieMsg{ QDateTime::currentDateTime(), MsgCode, MsgData, ProcessName, BoxName, SSbieMsg::eSbieMessage });
-
-	if (m_pMessageLog) {
-		QString Link, Message = FormatSbieMessage(MsgCode, MsgData, ProcessName, &Link);
-		AddLogMessage(QDateTime::currentDateTime(), Message, Link);
-	}
+	const SSbieMsg message{ QDateTime::currentDateTime(), MsgCode, MsgData, ProcessName, BoxName, SSbieMsg::eSbieMessage };
+	AppendMessageLog(message);
 
 	if ((MsgCode & 0xFFFF) == 6004) // certificate error
 		return; // don't pop that one up
@@ -4861,7 +5115,7 @@ void CSandMan::OnLogSbieMessage(quint32 MsgCode, const QStringList& MsgData, qui
 		return; // don't pop that one up
 
 	if(MsgCode != 0 && theConf->GetBool("Options/ShowNotifications", true) && !IsDisableMessages())
-		m_pPopUpWindow->AddLogMessage(MsgCode, MsgData, ProcessId);
+		m_pPopUpWindow->AddLogMessage(message, pProcess);
 }
 
 void CSandMan::ShowMessageBox(QWidget* Widget, QMessageBox::Icon Icon, const QString& Message)
@@ -4986,180 +5240,9 @@ QString CSandMan::MkGoUrl(const QString& Target)
 	return QString("https://sandboxie-plus.com/go.php?to=%1&language=%2").arg(Target).arg(QLocale::system().name());
 }
 
-bool CSandMan::SetCertificate(const QByteArray& Certificate)
+quint32 CSandMan::ReloadCert(QWidget* pWidget)
 {
-	g_Certificate = Certificate;
-	SB_STATUS Status = theAPI->SetDatFile("Certificate.dat", Certificate);
-	return Status;
-}
-
-bool CSandMan::CheckCertificate(QWidget* pWidget, int iType)
-{
-	QString Message;
-	if (iType == 1 || iType == 2)
-	{
-		if (iType == 1 ? g_CertInfo.opt_enc : g_CertInfo.opt_net)
-			return true;
-
-		Message = tr("The selected feature requires an <b>advanced</b> supporter certificate.");
-		if (iType == 2 && CERT_IS_TYPE(g_CertInfo, eCertPatreon))
-			Message.append(tr("<br />you need to be on the Great Patreon level or higher to unlock this feature."));
-		else if (g_CertInfo.active)
-			Message.append(tr("<br /><a href=\"https://sandboxie-plus.com/go.php?to=sbie-upgrade-cert\">Upgrade your Certificate</a> to unlock advanced features."));
-		else
-			Message.append(tr("<br /><a href=\"https://sandboxie-plus.com/go.php?to=sbie-get-cert\">Become a project supporter</a>, and receive a <a href=\"https://sandboxie-plus.com/go.php?to=sbie-cert\">supporter certificate</a>"));
-	}
-	else
-	{
-		if (iType == -1 ? g_CertInfo.active : g_CertInfo.opt_sec)
-			return true;
-
-		if(iType == 2)
-			Message = tr("The selected feature set is only available to project supporters.<br />"
-				"<a href=\"https://sandboxie-plus.com/go.php?to=sbie-get-cert\">Become a project supporter</a>, and receive a <a href=\"https://sandboxie-plus.com/go.php?to=sbie-cert\">supporter certificate</a>");
-		else
-			Message = tr("The selected feature set is only available to project supporters. Processes started in a box with this feature set enabled without a supporter certificate will be terminated after 5 minutes.<br />"
-				"<a href=\"https://sandboxie-plus.com/go.php?to=sbie-get-cert\">Become a project supporter</a>, and receive a <a href=\"https://sandboxie-plus.com/go.php?to=sbie-cert\">supporter certificate</a>");
-	}
-
-	QMessageBox msgBox(pWidget);
-	msgBox.setTextFormat(Qt::RichText);
-	msgBox.setIcon(QMessageBox::Information);
-	msgBox.setWindowTitle("Sandboxie-Plus");
-	msgBox.setText(Message);
-	msgBox.setStandardButtons(QMessageBox::Ok);
-	msgBox.exec();
-	/*msgBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
-	if (msgBox.exec() == QDialogButtonBox::Yes) {
-		OpenUrl(QUrl("https://sandboxie-plus.com/go.php?to=sbie-get-cert"));
-	}*/
-
-	return false;
-}
-
-void InitCertSlot();
-
-SB_STATUS CSandMan::ReloadCert(QWidget* pWidget)
-{
-	SB_STATUS Status = theAPI->ReloadCert();
-
-	theAPI->GetDriverInfo(-1, &g_CertInfo.State, sizeof(g_CertInfo.State));
-
-	if (!Status.IsError())
-	{
-		quint8 CertBlocked = 0;
-		theAPI->GetSecureParam("CertBlocked", &CertBlocked, sizeof(CertBlocked));
-		if (CertBlocked) {
-			if (g_CertInfo.type == eCertEvaluation)
-				g_CertInfo.active = 0; // no eval when cert blocked
-			else {
-				CertBlocked = 0;
-				theAPI->SetSecureParam("CertBlocked", &CertBlocked, sizeof(CertBlocked));
-			}
-		}
-	}
-	else if (Status.GetStatus() == 0xC0000804L /*STATUS_CONTENT_BLOCKED*/)
-	{
-		QMessageBox::critical(pWidget ? pWidget : this, "Sandboxie-Plus",
-			tr("The certificate you are attempting to use has been blocked, meaning it has been invalidated for cause. Any attempt to use it constitutes a breach of its terms of use!"));
-
-		quint8 CertBlocked = 1;
-		theAPI->SetSecureParam("CertBlocked", &CertBlocked, sizeof(CertBlocked));
-	}
-	else if (Status.GetStatus() != 0xC0000225L /*STATUS_NOT_FOUND*/)
-	{
-		QString Info;
-		switch (Status.GetStatus())
-		{
-		case 0xC000000DL: /*STATUS_INVALID_PARAMETER*/
-		case 0xC0000079L: /*STATUS_INVALID_SECURITY_DESCR:*/
-		case 0xC000A000L: /*STATUS_INVALID_SIGNATURE:*/			Info = tr("The Certificate Signature is invalid!"); break;
-		case 0xC0000024L: /*STATUS_OBJECT_TYPE_MISMATCH:*/		Info = tr("The Certificate is not suitable for this product."); break;
-		case 0xC0000485L: /*STATUS_FIRMWARE_IMAGE_INVALID:*/	Info = tr("The Certificate is node locked."); break;
-		default:												Info = QString("0x%1").arg((quint32)Status.GetStatus(), 8, 16, QChar('0'));
-		}
-
-		QMessageBox::critical(pWidget ? pWidget : this, "Sandboxie-Plus", tr("The support certificate is not valid.\nError: %1").arg(Info));
-	}
-
-#ifdef _DEBUG
-	qDebug() << "g_CertInfo" << g_CertInfo.State;
-	qDebug() << "g_CertInfo.active" << g_CertInfo.active;
-	qDebug() << "g_CertInfo.expired" << g_CertInfo.expired;
-	qDebug() << "g_CertInfo.outdated" << g_CertInfo.outdated;
-	qDebug() << "g_CertInfo.grace_period" << g_CertInfo.grace_period;
-	qDebug() << "g_CertInfo.type" << CSettingsWindow::GetCertType();
-	qDebug() << "g_CertInfo.level" << CSettingsWindow::GetCertLevel();
-#endif
-
-	if (g_CertInfo.active)
-	{
-		// behave as if there would be no certificate at all
-		if (theConf->GetBool("Debug/IgnoreCertificate", false))
-			g_CertInfo.State = 0;
-		else
-		{
-			// simulate certificate being about to expire in 3 days from now
-			if (theConf->GetBool("Debug/CertFakeAboutToExpire", false))
-				g_CertInfo.expirers_in_sec = 3 * 24 * 3600;
-
-			// simulate certificate having expired but being in the grace period
-			if (theConf->GetBool("Debug/CertFakeGracePeriode", false))
-				g_CertInfo.grace_period = 1;
-
-			// simulate a subscription type certificate having expired
-			if (theConf->GetBool("Debug/CertFakeOld", false)) {
-				g_CertInfo.active = 0;
-				g_CertInfo.expired = 1;
-			}
-
-			// simulate a perpetual use certificate being outside the update window
-			if (theConf->GetBool("Debug/CertFakeExpired", false)) {
-				// still valid
-				g_CertInfo.expired = 1;
-			}
-
-			// simulate a perpetual use certificate being outside the update window
-			// and having been applied to a version built after the update window has ended
-			if (theConf->GetBool("Debug/CertFakeOutdated", false)) {
-				g_CertInfo.active = 0;
-				g_CertInfo.expired = 1;
-				g_CertInfo.outdated = 1;
-			}
-
-			int Type = theConf->GetInt("Debug/CertFakeType", -1);
-			if (Type != -1)
-				g_CertInfo.type = Type << 2;
-
-			int Level = theConf->GetInt("Debug/CertFakeLevel", -1);
-			if (Level != -1)
-				g_CertInfo.level = Level;
-		}
-	}
-
-	if (CERT_IS_TYPE(g_CertInfo, eCertBusiness))
-		InitCertSlot();
-
-	if (CERT_IS_TYPE(g_CertInfo, eCertEvaluation))
-	{
-		if (g_CertInfo.expired)
-			OnLogMessage(tr("The evaluation period has expired!!!"));
-	}
-	else
-	{
-		if (g_CertInfo.outdated)
-			OnLogMessage(tr("The supporter certificate is not valid for this build, please get an updated certificate"));
-		// outdated always implicates it is no longer valid
-		else if (g_CertInfo.expired) // may be still valid for the current and older builds
-			OnLogMessage(tr("The supporter certificate has expired%1, please get an updated certificate")
-				.arg(!g_CertInfo.outdated ? tr(", but it remains valid for the current build") : ""));
-		else if (g_CertInfo.expirers_in_sec > 0 && g_CertInfo.expirers_in_sec < (60 * 60 * 24 * 30))
-			OnLogMessage(tr("The supporter certificate will expire in %1 days, please get an updated certificate").arg(g_CertInfo.expirers_in_sec / (60 * 60 * 24)));
-	}
-
-	emit CertUpdated();
-
-	return Status;
+	return CSupportCert::ReloadCert(pWidget ? pWidget : this); // then CertUpdated
 }
 
 void CSandMan::OnQueuedRequest(quint32 ClientPid, quint32 ClientTid, quint32 RequestId, const QVariantMap& Data)
@@ -5167,7 +5250,7 @@ void CSandMan::OnQueuedRequest(quint32 ClientPid, quint32 ClientTid, quint32 Req
 	if (Data["id"].toInt() == 0)
 	{
 		QVariantMap Ret;
-		Ret["retval"] = (theAPI->IsStarting(ClientPid) || CSupportDialog::ShowDialog()) ? 1 : 0;
+		Ret["retval"] = (theAPI->IsStarting(ClientPid) || CSbieCert::ShowReminder()) ? 1 : 0;
 #ifdef _WIN32
 		theAPI->SendQueueRpl(RequestId, Ret);
 #endif
@@ -6232,6 +6315,11 @@ void CSandMan::TryFix(quint32 MsgCode, const QStringList& MsgData, const QString
 	SetWindowPos((HWND)m_pPopUpWindow->winId(), HWND_NOTOPMOST , 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 #endif
 
+	ShowMessageAssistant(MsgCode, MsgData, ProcessName, BoxName);
+}
+
+void CSandMan::ShowMessageAssistant(quint32 MsgCode, const QStringList& MsgData, const QString& ProcessName, const QString& BoxName)
+{
 	QPointer<CBoxAssistant> pWizard = new CBoxAssistant(this);
 	pWizard->TryFix(MsgCode, MsgData, ProcessName, BoxName);
     pWizard->setAttribute(Qt::WA_DeleteOnClose);
@@ -6252,8 +6340,249 @@ void CSandMan::TryFix(quint32 MsgCode, const QStringList& MsgData, const QString
 	});
 }
 
+bool CSandMan::IsFollowingDocumentation() const
+{
+	return m_pDocumentationWindow && m_pDocumentationWindow->IsFollowing();
+}
+
+CDocumentationWindow* CSandMan::GetDocumentationWindow()
+{
+	if (!m_pDocumentationWindow)
+		m_pDocumentationWindow = new CDocumentationWindow();
+	return m_pDocumentationWindow.data();
+}
+
+#ifndef DEFAULT_DOCUMENTATION_SOURCE
+// Build default: 0 for GitHub Pages, 1 for the Sandboxie-Plus website.
+#define DEFAULT_DOCUMENTATION_SOURCE 0
+#endif
+
+static const QUrl GitHubDocumentation("https://sandboxie-plus.github.io/sandboxie-docs/");
+static const QUrl WebsiteDocumentation("https://sandboxie-plus.com/sandboxie/");
+
+static bool UseDocumentationWebsite()
+{
+	// Choosing the GitHub documentation is a premium feature: without an active
+	// certificate only the sandboxie-plus.com website is allowed.
+	if (!g_CertInfo.active)
+		return true;
+	const int source = theConf->GetInt("Options/DocumentationOnlineSource", 0);
+	return source == 1 || (source != 2 && DEFAULT_DOCUMENTATION_SOURCE == 1);
+}
+
+QUrl CSandMan::OnlineDocumentationUrl(const QString& path, const QString& fragment, const QString& setting)
+{
+	const bool website = UseDocumentationWebsite();
+	QUrl url = website ? WebsiteDocumentation : GitHubDocumentation;
+	QString article = path;
+	if (article.endsWith(".md", Qt::CaseInsensitive))
+		article.chop(3);
+	if (website)
+		article = article.section('/', -1).toLower();
+	if (!article.isEmpty())
+		url.setPath(url.path() + article + "/");
+	else if (!setting.isEmpty()) {
+		QUrlQuery query;
+		query.addQueryItem(website ? "s" : "q", setting.startsWith("Template_") ? QString("Template") : setting);
+		url.setQuery(query);
+	}
+	url.setFragment(fragment);
+	return url;
+}
+
+void CSandMan::OpenOnlineDocumentation(const QString& path, const QString& fragment, const QString& setting)
+{
+	// Explicit online navigation must not re-enter the documentation preference.
+	const QUrl url = OnlineDocumentationUrl(path, fragment, setting);
+	if (url.isEmpty())
+		return;
+#ifndef _WIN32
+	// QDesktopServices calls our HTTPS handler synchronously before opening the system browser.
+	m_OnlineDocumentationTarget = url;
+#endif
+	OpenBrowser(url, nullptr);
+#ifndef _WIN32
+	m_OnlineDocumentationTarget.clear();
+#endif
+}
+
+void CSandMan::ShowDocumentationInfo(QWidget* pParent, bool bOfferOnline)
+{
+	QMessageBox msgBox(pParent ? pParent : this);
+	msgBox.setTextFormat(Qt::RichText);
+	msgBox.setIcon(QMessageBox::Information);
+	msgBox.setWindowTitle("Sandboxie-Plus");
+	msgBox.setText(tr("The built-in documentation viewer and the GitHub documentation are available to <u>project supporters</u>. "
+		"Without an active supporter certificate the documentation is shown on the <a href=\"https://sandboxie-plus.com/sandboxie/\">sandboxie-plus.com</a> website.<br />"
+		"<a href=\"https://sandboxie-plus.com/go.php?to=sbie-get-cert\">Become a project supporter</a> to receive a <a href=\"https://sandboxie-plus.com/go.php?to=sbie-cert\">supporter certificate</a>."));
+	if (bOfferOnline) {
+		msgBox.setInformativeText(tr("Do you want to open the online documentation now?"));
+		msgBox.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+		msgBox.setDefaultButton(QMessageBox::Yes);
+		if (msgBox.exec() == QMessageBox::Yes)
+			OpenOnlineDocumentation(QString(), QString(), QString());
+	} else {
+		msgBox.setStandardButtons(QMessageBox::Ok);
+		msgBox.exec();
+	}
+}
+
+bool CSandMan::DocumentationName(const QUrl& url, QString& name)
+{
+	if (!url.isValid() || !url.userInfo().isEmpty() || url.port() != -1)
+		return false;
+
+	name = url.path();
+	if (url.hasQuery()) {
+		// Only the New Sandbox wizard's legacy link maps to this offline article.
+		if (url != QUrl("https://sandboxie-plus.com/go.php?to=sbie-delete-v2"))
+			return false;
+		name = "Content/Delete-V2";
+	} else {
+		const bool internal = url.scheme() == "sbie" && url.host() == "docs";
+		const bool web = url.scheme() == "https" || url.scheme() == "http";
+		const bool github = web && url.host() == GitHubDocumentation.host() && name.startsWith(GitHubDocumentation.path());
+		const bool website = web && url.host() == WebsiteDocumentation.host() && name.startsWith(WebsiteDocumentation.path());
+		if (internal) {
+			if (name == "/check" || name == "/installer" || name == "/apply")
+				return false;
+			name.remove(0, 1);
+		} else if (github || website)
+			name.remove(0, (github ? GitHubDocumentation : WebsiteDocumentation).path().size());
+		else
+			return false;
+
+		if (name.endsWith('/'))
+			name.chop(1);
+		if (name.endsWith(".html"))
+			name.chop(5);
+		if (name.isEmpty())
+			return true;
+		const bool qualified = name.startsWith("Content/") || name.startsWith("PlusContent/");
+		if ((github && !qualified) || (website && qualified) || name.count('/') != (qualified ? 1 : 0))
+			return false;
+		const QString stem = name.section('/', -1);
+		if (stem.isEmpty() || stem.contains('.') || stem.contains('\\'))
+			return false;
+	}
+
+	return true;
+}
+
+bool CSandMan::RouteDocumentation(const QUrl& url)
+{
+	QString name;
+	if (!DocumentationName(url, name))
+		return false;
+
+	auto openOnline = [&]() {
+		// A flat legacy link needs the archive to recover its directory and original case.
+		QString path = name;
+		if (!name.isEmpty() && !name.contains('/') && !UseDocumentationWebsite())
+			path = GetDocumentation()->ResolvePage(name);
+		OpenOnlineDocumentation(path, url.fragment(), name);
+		return true;
+	};
+	switch (ChooseDocumentationTarget()) {
+	case DocumentationTarget::Online: return openOnline();
+	case DocumentationTarget::Cancel: return true;
+	case DocumentationTarget::Offline: break;
+	}
+
+	const bool metadataOnly = GetDocumentationSource() == MetadataOnly;
+	if (name.isEmpty() && (metadataOnly || GetDocumentation()->IsOpen())) {
+		GetDocumentationWindow()->ShowDocumentation(true);
+		return true;
+	}
+	CDocumentation* docs = GetDocumentation();
+	const QString path = docs->ResolvePage(name);
+	if (metadataOnly) {
+		// A guide can share a name with a setting. Prefer the pack's explicit association.
+		const QString key = path.isEmpty() ? name.section('/', -1) : docs->PageEntry(path).value("documents").toString();
+		SettingInfo info;
+		if (!key.isEmpty() && CIniHighlighter::EnsureSettingsLoaded() && CIniHighlighter::GetSettingInfo(key, &info)) {
+			GetDocumentationWindow()->ShowSetting(info.name.isEmpty() ? key : info.name, 0, true, url.fragment());
+			return true;
+		}
+	}
+	if (!path.isEmpty() && GetDocumentationWindow()->ShowPage(path, url.fragment()))
+		return true;
+	if (theConf->GetBool("Options/DocumentationOnlineFallback", true))
+		return openOnline();
+	QMessageBox::information(QApplication::activeWindow(), tr("Documentation"),
+		tr("This documentation is not available offline."));
+	return true;
+}
+
+CSandMan::DocumentationTarget CSandMan::ChooseDocumentationTarget()
+{
+	// The built-in viewer is a premium feature; without an active certificate
+	// documentation always opens online (forced to the website by UseDocumentationWebsite).
+	if (!g_CertInfo.active)
+		return DocumentationTarget::Online;
+	const int mode = theConf->GetInt("Options/DocumentationMode", 0);
+	if (mode == 2) {
+		QMessageBox box(QMessageBox::Question, tr("Documentation"), tr("Where do you want to open this documentation?"),
+			QMessageBox::Cancel, QApplication::activeWindow());
+		QPushButton* offline = box.addButton(tr("Built-in Browser"), QMessageBox::AcceptRole);
+		QPushButton* online = box.addButton(tr("Online"), QMessageBox::ActionRole);
+		box.exec();
+		if (box.clickedButton() == online)
+			return DocumentationTarget::Online;
+		if (box.clickedButton() != offline)
+			return DocumentationTarget::Cancel;
+	} else if (mode != 1)
+		return DocumentationTarget::Online;
+	return DocumentationTarget::Offline;
+}
+
+CSandMan::DocumentationSource CSandMan::GetDocumentationSource() const
+{
+	const int source = theConf->GetInt("Options/DocumentationSource", CombinedSource);
+	return source == DocumentationOnly || source == MetadataOnly ? DocumentationSource(source) : CombinedSource;
+}
+
+void CSandMan::SetDocumentationLanguage(const QString& language, bool interfaceChanged)
+{
+	if (language != theConf->GetString("Options/DocumentationLanguage"))
+		theConf->SetValue("Options/DocumentationLanguage", language);
+	else if (!interfaceChanged || !language.isEmpty())
+		return;
+	emit DocumentationChanged(false);
+}
+
+void CSandMan::ReloadDocumentation()
+{
+	if (m_Documentation)
+		m_Documentation->Close();
+	GetDocumentation();
+	emit DocumentationChanged(true);
+}
+
+void CSandMan::SetDocumentationSource(int source)
+{
+	if (source < CombinedSource || source > MetadataOnly || source == GetDocumentationSource())
+		return;
+	theConf->SetValue("Options/DocumentationSource", source);
+	emit DocumentationSourceChanged(source);
+}
+
+void CSandMan::OpenSettingDocumentation(const QString& name, char context, bool activate)
+{
+	const DocumentationTarget target = ChooseDocumentationTarget();
+	if (target == DocumentationTarget::Cancel)
+		return;
+	if (target == DocumentationTarget::Offline) {
+		GetDocumentationWindow()->ShowSetting(name, context, activate);
+		return;
+	}
+	OpenOnlineDocumentation(CDocumentationWindow::SettingPage(GetDocumentation(), name), QString(), name.section('=', 0, 0));
+}
+
 void CSandMan::OpenUrl(QUrl url)
 {
+	if (url != m_OnlineDocumentationTarget && RouteDocumentation(url))
+		return;
 	QString scheme = url.scheme();
 	QString host = url.host();
 	QString path = url.path();
@@ -6282,11 +6611,72 @@ void CSandMan::OpenUrl(QUrl url)
 			m_pUpdater->RunInstaller(false);
 		else if (path == "/apply")
 			m_pUpdater->ApplyUpdate(COnlineUpdater::eFull, false);
-		else
-			OpenUrl("https://sandboxie-plus.com/sandboxie" + path);
+		else {
+			QUrl online = WebsiteDocumentation;
+			online.setPath(online.path().chopped(1) + path);
+			if (host == "docs" && url.hasFragment())
+				online.setFragment(url.fragment());
+			OpenUrl(online);
+		}
 		return;
 	}
 
+	OpenBrowser(url, nullptr);
+}
+
+void CSandMan::OpenMessageDocumentation(const SSbieMsg& msg)
+{
+	if (msg.MsgCode)
+		OpenMessageLink(MakeSbieMsgLink(msg.MsgCode, msg.MsgData, msg.ProcessName), msg);
+}
+
+// Return false only when the caller should open its original online link.
+bool CSandMan::HandleMessageDocumentation(quint32 code)
+{
+	const DocumentationTarget target = ChooseDocumentationTarget();
+	if (target == DocumentationTarget::Cancel)
+		return true;
+	if (target == DocumentationTarget::Offline) {
+		CDocumentation* docs = GetDocumentation();
+		const QString topic = QString("SBIE%1").arg(code & 0xFFFF);
+		const QString path = docs->ResolvePage(topic);
+		if (!path.isEmpty() && GetDocumentationWindow()->ShowPage(path, QString()))
+			return true;
+		if (!theConf->GetBool("Options/DocumentationOnlineFallback", true)) {
+			if (docs->IsOpen() && GetDocumentationWindow()->ShowMessageIndex(topic))
+				return true;
+			QMessageBox::information(QApplication::activeWindow(), tr("Documentation"),
+				docs->IsOpen() ? tr("%1 and the SBIE message index are not available offline.").arg(topic)
+					: tr("The offline documentation package is unavailable. Cannot open %1.").arg(topic));
+			return true;
+		}
+	}
+	return false;
+}
+
+void CSandMan::OpenWizardMessageDocumentation(quint32 code, QString link)
+{
+	// The wizard is already troubleshooting this message. Do not offer to start another one.
+	if (code && !link.isEmpty() && !HandleMessageDocumentation(code))
+		OpenUrl(link);
+}
+
+void CSandMan::OpenMessageLink(QString link, SSbieMsg msg)
+{
+	// Keep a copy of the message across modal prompts; its log row may be evicted.
+	if (link.isEmpty() || HandleMessageDocumentation(msg.MsgCode))
+		return;
+
+	// Only generated message documentation links carry a troubleshooting context.
+	QUrl url(link);
+	QUrlQuery query(url);
+	query.addQueryItem("language", QLocale::system().name());
+	url.setQuery(query);
+	OpenBrowser(url, &msg);
+}
+
+void CSandMan::OpenBrowser(QUrl url, const SSbieMsg* msg)
+{
 #ifndef _WIN32
 	// in the browser of this system; a box has none of its own to offer
 	QDesktopServices::openUrl(url);
@@ -6309,12 +6699,22 @@ void CSandMan::OpenUrl(QUrl url)
 		mb.setStandardButtons(QDialogButtonBox::Yes | QDialogButtonBox::No | QDialogButtonBox::Cancel);
 		mb.button(QDialogButtonBox::Yes)->setText(tr("Sandboxed"));
 		mb.button(QDialogButtonBox::No)->setText(tr("Unsandboxed"));
+		QPushButton* fix = nullptr;
+		if (msg && CanTroubleshoot(*msg)) {
+			fix = mb.addButton(tr("Troubleshoot..."), QDialogButtonBox::ActionRole);
+			connect(fix, &QPushButton::clicked, &mb, &QDialog::accept);
+			fix->setIcon(GetIcon("FirstAid"));
+		}
 		mb.setDefaultButton(QDialogButtonBox::Yes);
 		mb.exec();
+		if (fix && mb.clickedButton() == fix) {
+			TroubleshootMessage(*msg);
+			return;
+		}
 		bCheck = mb.isChecked();
 		QDialogButtonBox::StandardButton Ret = mb.clickedStandardButton();
 
-		if (Ret == QDialogButtonBox::Cancel) return;
+		if (Ret != QDialogButtonBox::Yes && Ret != QDialogButtonBox::No) return;
 		iSandboxed = Ret == QDialogButtonBox::Yes ? 1 : 0;
 		if(bCheck) theConf->SetValue("Options/OpenUrlsSandboxed", iSandboxed);
 	}
@@ -6509,8 +6909,17 @@ void CSandMan::LoadLanguage(const QString& Lang, const QString& Module, int Inde
 	if (Index == 0)
 		BrandSetLanguage(QString(), QString());
 
+	QString LangDir;
+	if (LoadTranslation(m_Translator[Index], Lang, Module, &LangDir))
+		BrandAddTranslation(&m_Translator[Index]);
+	if (Index == 0)
+		BrandSetLanguage(Lang, LangDir);
+}
+
+bool CSandMan::LoadTranslation(QTranslator& translator, const QString& Lang, const QString& Module, QString* pLangDir)
+{
 	if (Lang.isEmpty())
-		return;
+		return false;
 
 	QString LangAux = Lang; // Short version as fallback
 	LangAux.truncate(LangAux.lastIndexOf('_'));
@@ -6522,16 +6931,14 @@ void CSandMan::LoadLanguage(const QString& Lang, const QString& Module, int Inde
 	else
 		LangDir = QApplication::applicationDirPath() + "/translations/";
 
+	if (pLangDir)
+		*pLangDir = LangDir;
+
 	QString LangPath = LangDir + Module + "_";
 	bool bAux = false;
 	if (QFile::exists(LangPath + Lang + ".qm") || (bAux = QFile::exists(LangPath + LangAux + ".qm")))
-	{
-		if(m_Translator[Index].load(LangPath + (bAux ? LangAux : Lang) + ".qm", LangDir))
-			BrandAddTranslation(&m_Translator[Index]);
-	}
-	// the build's own words for this language, beside its translation
-	if (Index == 0)
-		BrandSetLanguage(Lang, LangDir);
+		return translator.load(LangPath + (bAux ? LangAux : Lang) + ".qm", LangDir);
+	return false;
 }
 
 void CSandMan::OnHelp()
@@ -6550,7 +6957,7 @@ void CSandMan::OnHelp()
 	if (sender() == m_pContribution)
 		Open(QUrl("https://sandboxie-plus.com/go.php?to=sbie-contribute"));
 	else if (sender() == m_pManual)
-		Open(QUrl("https://sandboxie-plus.com/go.php?to=sbie-docs"));
+		OpenOnlineDocumentation(QString(), QString());
 	else if (sender() == m_pForum)
 		Open(QUrl("https://sandboxie-plus.com/go.php?to=sbie-forum"));
 	else
@@ -6634,9 +7041,9 @@ void CSandMan::OnAbout()
 
 			font.setPointSize(12);
 			painter.setFont(font);
-			painter.setPen(CSettingsWindow::GetCertColor());
+			painter.setPen(CSupportCert::GetCertColor());
 
-			QString Type = CSettingsWindow::GetCertType();
+			QString Type = CSupportCert::GetCertType();
 			QSize TypeSize = QFontMetrics(painter.font()).size(Qt::TextSingleLine, Type);
 			//painter.drawText((128 - TypeSize.width()) / 2, 128, TypeSize.width(), TypeSize.height(), 0, Type);
 			painter.drawText(0, 128 - 8, 128, TypeSize.height(), Qt::AlignHCenter, Type);
@@ -6647,7 +7054,7 @@ void CSandMan::OnAbout()
 				painter.setFont(font);
 				painter.setPen(Qt::black);
 
-				QString Level = CSettingsWindow::GetCertLevel();
+				QString Level = CSupportCert::GetCertLevel();
 				painter.drawText(0, 128 + 8, 120, TypeSize.height(), Qt::AlignRight, Level);
 			}
 		}
@@ -6683,174 +7090,3 @@ QT_TRANSLATE_NOOP("CSandBox", "Finishing Snapshot Merge..."),
 #ifdef _WIN32
 #include "SbieFindWnd.cpp"
 #endif
-
-std::wstring g_SlotName;
-#ifdef _WIN32
-HANDLE g_MailThread = NULL;
-wchar_t g_MyName[MAX_COMPUTERNAME_LENGTH + 1];
-#endif
-bool g_MailRun = false;
-quint64 g_LastSlotScan = 0;
-std::map<std::wstring, quint64> g_CertUsers;
-std::mutex g_CertUsersLock;
-int g_CertAmount = 0;
-
-// The seats of a certificate (AMOUNT): the instances on the network that use
-// the same one are counted through a mailslot. Windows only, and by decision,
-// not for want of a port (2026-12-07): on Linux a certificate's seats are not
-// counted. On Windows it is best effort too, mailslots being deprecated.
-// CountSeats() is 0 there and g_CertAmount stays 0, so nothing ever exceeds.
-void SlotSend(const std::wstring& message)
-{
-#ifdef _WIN32 // Windows only, see above SlotSend
-	std::wstring strSlotName = L"\\\\*\\mailslot\\" + g_SlotName;
-    HANDLE hSlot = CreateFileW(strSlotName.c_str(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ,
-        (LPSECURITY_ATTRIBUTES) NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        (HANDLE) NULL);
-    if (hSlot == INVALID_HANDLE_VALUE)
-    {
-		//GetLastError();
-		return;
-    }
-
-    DWORD cbWritten;
-	WriteFile(hSlot, message.c_str(), (DWORD)(message.size() + 1) * sizeof(wchar_t), &cbWritten, NULL);
-
-	CloseHandle(hSlot);
-#endif
-}
-
-void CleanUpSeats()
-{
-#ifdef _WIN32 // Windows only, see above SlotSend
-	std::lock_guard<std::mutex> lock(g_CertUsersLock);
-
-	for (auto I = g_CertUsers.begin(); I != g_CertUsers.end();) {
-		if (I->second + 10 * 1000 < g_LastSlotScan)
-			I = g_CertUsers.erase(I);
-		else
-			++I;
-	}
-#endif
-}
-
-void ScanForSeats()
-{
-#ifdef _WIN32 // Windows only, see above SlotSend
-	if (g_LastSlotScan + 5 * 1000 < GetTickCount64())
-		SlotSend(L"?");
-#endif
-}
-
-int CountSeats()
-{
-#ifdef _WIN32 // Windows only, see above SlotSend
-	std::lock_guard<std::mutex> lock(g_CertUsersLock);
-	return g_CertUsers.size();
-#else
-	return {};
-#endif
-}
-
-#ifdef _WIN32 // Windows only, see above SlotSend
-DWORD WINAPI MailThreadFunc(LPVOID lpParam)
-{
-	std::wstring strSlotName = L"\\\\.\\mailslot\\" + g_SlotName;
-	HANDLE hSlot = CreateMailslotW(strSlotName.c_str(),
-        0,                             // no maximum message size
-        MAILSLOT_WAIT_FOREVER,         // no time-out for operations
-        (LPSECURITY_ATTRIBUTES) NULL); // default security
-    if (hSlot == INVALID_HANDLE_VALUE)  {
-        //GetLastError()
-        return FALSE;
-    }
-
-	ScanForSeats();
-
-	int EvalCounter = 0;
-
-	while (g_MailRun)
-	{
-		DWORD cbMessage;
-		DWORD dwMessageCount;
-		if(!GetMailslotInfo(hSlot, // mailslot handle
-			(LPDWORD)NULL,         // no maximum message size
-			&cbMessage,            // size of next message
-			&dwMessageCount,       // number of messages
-			(LPDWORD)NULL))        // no read time-out
-		{
-			//GetLastError();
-			continue;
-		}
-
-		if (cbMessage == MAILSLOT_NO_MESSAGE)
-		{
-			if (EvalCounter && --EvalCounter == 0) {
-				if (CountSeats() > g_CertAmount) {
-					QTimer::singleShot(0, theGUI, []() {
-						if(!CSupportDialog::ShowDialog())
-							CSandMan::RequestQuit();
-					});
-				}
-			}
-
-			//printf("Waiting for a message...\n");
-			Sleep(100);
-			continue;
-		}
-
-		DWORD cbRead;
-		wchar_t* lpszBuffer = (wchar_t*)GlobalAlloc(GPTR, (cbMessage + 1) * sizeof(wchar_t));
-		if (ReadFile(hSlot, lpszBuffer, cbMessage, &cbRead, NULL))
-		{
-			lpszBuffer[cbRead/sizeof(wchar_t)] = L'\0';
-			if (_wcsicmp(lpszBuffer, L"?") == 0)
-			{
-				if (g_LastSlotScan + 10 * 1000 < GetTickCount64()) {
-					CleanUpSeats();
-					g_LastSlotScan = GetTickCount64();
-					if(g_CertAmount)
-						EvalCounter = 30; // 3 sec
-				}
-
-				SlotSend(g_MyName);
-			}
-			else
-			{
-				std::lock_guard<std::mutex> lock(g_CertUsersLock);
-				g_CertUsers[lpszBuffer] = GetTickCount64();
-			}
-		}
-		GlobalFree((HGLOBAL)lpszBuffer);
-	}
-
-	return TRUE;
-}
-#endif
-
-void InitCertSlot()
-{
-#ifdef _WIN32 // Windows only, see above SlotSend
-	DWORD dwSize = ARRSIZE(g_MyName);
-	GetComputerNameW(g_MyName, &dwSize);
-
-	if (g_MailRun) {
-		g_MailRun = false;
-		if (WaitForSingleObject(g_MailThread, 10 * 1000) != WAIT_OBJECT_0)
-			TerminateThread(g_MailThread, -2);
-		g_MailThread = NULL;
-	}
-
-	auto CertData = GetArguments(g_Certificate, L'\n', L':');
-	QString UpdateKey = CertData.value("UPDATEKEY");
-	g_SlotName = L"sbie-plus_" + UpdateKey.toStdWString();
-	g_CertAmount = CertData.value("AMOUNT").toInt();
-
-	g_MailRun = true;
-	g_MailThread = CreateThread(NULL, 0, MailThreadFunc, NULL, 0, NULL);
-#endif
-}
